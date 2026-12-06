@@ -49,7 +49,14 @@ const ALL_NSE_ASSETS = [
 ];
 
 function App() {
-  const [data, setData]                   = useState(null);
+  const [data, setData]                   = useState({
+    stock: "SBIN", stock_name: "State Bank of India", price: 0,
+    signal: "WAIT", final_signal: "WAIT", ema20: 0, ema50: 0, rsi: 50,
+    vwap: 0, pdh: 0, pdl: 0, market_status: "IDLE",
+    last_updated: "Idle (Click Start)"
+  });
+  const [engineRunning, setEngineRunning] = useState(false);
+  const [engineLoading, setEngineLoading] = useState(false);
   const [history, setHistory]             = useState([]);
   const [stocksList, setStocksList]       = useState(ALL_NSE_ASSETS);
   const [activeStock, setActiveStock]     = useState("SBIN");
@@ -75,7 +82,48 @@ function App() {
   const [orbSlPts, setOrbSlPts]           = useState("50");
   const [orbMonth, setOrbMonth]           = useState("ALL");
   const [orbUseVwap, setOrbUseVwap]       = useState(true);
-  const [activeTab, setActiveTab]         = useState("BACKTEST"); // BACKTEST | LIVE | PAPER | ALL
+  const [activeTab, setActiveTab]         = useState("BACKTEST"); // BACKTEST | OPTIONS | LIVE | PAPER | ALL
+
+  // Option Chain & Budget Calculator State (Default: NIFTY)
+  const [optSymbol, setOptSymbol]         = useState("NIFTY");
+  const [optExpiry, setOptExpiry]         = useState("");
+  const [optData, setOptData]             = useState(null);
+  const [optLoading, setOptLoading]       = useState(false);
+  const [optType, setOptType]             = useState("CE");
+  const [optStrike, setOptStrike]         = useState("");
+  const [optPremium, setOptPremium]       = useState("120");
+  const [optLots, setOptLots]             = useState("1");
+  const [optTargetPts, setOptTargetPts]   = useState("30");
+  const [optSlPts, setOptSlPts]           = useState("15");
+  const [optBudget, setOptBudget]         = useState("15000");
+
+  const handleFetchOptionChain = async (symOverride = null, expOverride = null) => {
+    const targetSym = symOverride || optSymbol;
+    const targetExp = expOverride !== null ? expOverride : optExpiry;
+    setOptLoading(true);
+    try {
+      const res = await axios.get(`${BASE_URL}/option-chain`, {
+        params: { symbol: targetSym, expiry: targetExp || undefined }
+      });
+      if (res.data?.success) {
+        setOptData(res.data);
+        if (res.data.expiry) setOptExpiry(res.data.expiry);
+        // Auto-select ATM CE premium if strike not yet set
+        const atmRow = (res.data.chain || []).find(r => r.is_atm);
+        if (atmRow) {
+          setOptStrike(String(atmRow.strike));
+          setOptPremium(String(optType === "CE" ? atmRow.ce_ltp : atmRow.pe_ltp));
+        }
+        showNotice(`✅ Loaded Option Chain for ${targetSym} (Spot: ₹${res.data.spot})`, "success");
+      } else {
+        showNotice(res.data?.error || "Could not load Option Chain", "error");
+      }
+    } catch (e) {
+      showNotice("Failed to fetch Option Chain", "error");
+    } finally {
+      setOptLoading(false);
+    }
+  };
 
   const handleRunOrbBacktest = async (refresh = false, customT = null, customS = null) => {
     setOrbLoading(true);
@@ -139,14 +187,61 @@ function App() {
     }
   };
 
-  // Initial load
+  const fetchEngineStatus = async () => {
+    try {
+      const res = await axios.get(`${BASE_URL}/engine/status`);
+      const isRunning = Boolean(res.data?.running);
+      setEngineRunning(isRunning);
+      if (isRunning) fetchData();
+    } catch (e) {
+      // Backend might be waking up on Render free tier
+    }
+  };
+
+  const handleStartEngine = async () => {
+    setEngineLoading(true);
+    try {
+      const res = await axios.post(`${BASE_URL}/engine/start`);
+      if (res.data?.success) {
+        setEngineRunning(true);
+        showNotice("🚀 Live Engine started! Logging into Angel One & loading data...", "success");
+        setTimeout(fetchData, 1500);
+      }
+    } catch (e) {
+      showNotice("Failed to start Live Engine", "error");
+    } finally {
+      setEngineLoading(false);
+    }
+  };
+
+  const handleStopEngine = async () => {
+    setEngineLoading(true);
+    try {
+      const res = await axios.post(`${BASE_URL}/engine/stop`);
+      if (res.data?.success) {
+        setEngineRunning(false);
+        showNotice("⏹️ Live Engine stopped. RAM & credentials are idle.", "info");
+      }
+    } catch (e) {
+      showNotice("Failed to stop Live Engine", "error");
+    } finally {
+      setEngineLoading(false);
+    }
+  };
+
+  // Initial load: do NOT auto-start backtest or live engine until user clicks Start
   useEffect(() => {
     fetchStocks();
+    fetchEngineStatus();
+  }, []);
+
+  // Poll live data ONLY when Live Engine is explicitly started
+  useEffect(() => {
+    if (!engineRunning) return;
     fetchData();
-    handleRunOrbBacktest(false);
     const dataTimer = setInterval(fetchData, 4000);
     return () => clearInterval(dataTimer);
-  }, []);
+  }, [engineRunning]);
 
   // Tick every 30s to keep countdown fresh
   useEffect(() => {
@@ -288,21 +383,6 @@ function App() {
       setActionLoading(false);
     }
   };
-
-  // ── Loading Screen ──
-  if (!data) return (
-    <div style={styles.fullPageCenter}>
-      <div style={styles.loadingBox}>
-        <div style={{ fontSize: "44px" }}>📈</div>
-        <div style={styles.loadingText}>Connecting to AlphaBot Engine...</div>
-        {apiError && (
-          <div style={styles.errorBanner}>
-            ⚠️ Cannot reach backend. Please ensure <code>python main.py</code> is running on port 8001.
-          </div>
-        )}
-      </div>
-    </div>
-  );
 
   const isClosed = data.market_status === "CLOSED";
   const todayStr = new Date().toLocaleDateString("en-CA");
@@ -862,6 +942,7 @@ function App() {
         }}>
           {[
             { id: "BACKTEST", label: "🧪 1-Year NIFTY Backtester" },
+            { id: "OPTIONS", label: "⛓️ Option Chain & Budget" },
             { id: "LIVE", label: "📈 Live Chart & Signals" },
             { id: "PAPER", label: "💼 Paper Trading Desk" },
             { id: "ALL", label: "📋 All-in-One View" }
@@ -1206,6 +1287,355 @@ function App() {
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* ── 1B. LIVE OPTION CHAIN & BUDGET / LOT P&L CALCULATOR ── */}
+          {(activeTab === "OPTIONS" || activeTab === "ALL") && (() => {
+            const lotSize = optData?.lot_size || (optSymbol === "NIFTY" ? 75 : optSymbol === "BANKNIFTY" ? 30 : 500);
+            const premNum = parseFloat(optPremium) || 0;
+            const lotsNum = Math.max(1, parseInt(optLots, 10) || 1);
+            const qtyTotal = lotsNum * lotSize;
+            const tgtPtsNum = parseFloat(optTargetPts) || 0;
+            const slPtsNum = parseFloat(optSlPts) || 0;
+            const budgetNum = parseFloat(optBudget) || 0;
+
+            const capitalRequired = premNum * qtyTotal;
+            const profitAtTarget = tgtPtsNum * qtyTotal;
+            const lossAtSl = slPtsNum * qtyTotal;
+            const targetExitPrem = premNum + tgtPtsNum;
+            const slExitPrem = Math.max(0, premNum - slPtsNum);
+            const roiPct = capitalRequired > 0 ? ((profitAtTarget / capitalRequired) * 100).toFixed(1) : "0";
+            const riskPct = capitalRequired > 0 ? ((lossAtSl / capitalRequired) * 100).toFixed(1) : "0";
+            const rrRatio = slPtsNum > 0 ? (tgtPtsNum / slPtsNum).toFixed(2) : "—";
+            const costPerLot = premNum * lotSize;
+            const maxAffordableLots = costPerLot > 0 ? Math.floor(budgetNum / costPerLot) : 0;
+
+            return (
+              <div style={styles.historyCard}>
+                {/* Header + Asset Dropdown (Default NIFTY) + Fetch Button */}
+                <div style={{ ...styles.cardHeaderRow, flexWrap: "wrap", gap: "12px" }}>
+                  <div>
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                      <span style={{ fontSize: "16px", fontWeight: "800", color: "#0f172a" }}>
+                        ⛓️ Live Option Chain &amp; Lot / Budget Calculator
+                      </span>
+                      {optData?.source && (
+                        <span style={{
+                          fontSize: "11px", fontWeight: "700", backgroundColor: "#eff6ff",
+                          color: "#1d4ed8", padding: "2px 8px", borderRadius: "10px", border: "1px solid #bfdbfe"
+                        }}>
+                          {optData.source}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: "12px", color: "#64748b", marginTop: "3px" }}>
+                      Select any NSE Stock or Index (Default: NIFTY 50), click any CE/PE strike to auto-fill Premium, and calculate exact Capital, Target Profit &amp; Stop-Loss Risk.
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                    <select
+                      value={optSymbol}
+                      onChange={(e) => {
+                        const newSym = e.target.value;
+                        setOptSymbol(newSym);
+                        setOptExpiry("");
+                        handleFetchOptionChain(newSym, "");
+                      }}
+                      style={{ ...styles.moreStocksDropdown, marginLeft: 0 }}
+                    >
+                      <option value="NIFTY">NIFTY — NIFTY 50 Index (Default)</option>
+                      {stocksList.filter(s => s.symbol !== "NIFTY").map(s => (
+                        <option key={s.symbol} value={s.symbol}>
+                          {s.symbol} — {s.name} ({s.type})
+                        </option>
+                      ))}
+                    </select>
+
+                    {optData?.expiries && optData.expiries.length > 0 && (
+                      <select
+                        value={optExpiry}
+                        onChange={(e) => {
+                          setOptExpiry(e.target.value);
+                          handleFetchOptionChain(optSymbol, e.target.value);
+                        }}
+                        style={{ ...styles.moreStocksDropdown, marginLeft: 0 }}
+                      >
+                        {optData.expiries.map(exp => (
+                          <option key={exp} value={exp}>{exp}</option>
+                        ))}
+                      </select>
+                    )}
+
+                    <button
+                      onClick={() => handleFetchOptionChain()}
+                      disabled={optLoading}
+                      style={{
+                        backgroundColor: "#2563eb", color: "#ffffff", border: "none",
+                        padding: "8px 16px", borderRadius: "8px", fontSize: "12px", fontWeight: "700",
+                        cursor: optLoading ? "not-allowed" : "pointer", opacity: optLoading ? 0.7 : 1
+                      }}
+                    >
+                      {optLoading ? "⏳ Fetching Option Chain..." : "▶ Fetch Live Option Chain"}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Option Premium / Lots / Target / SL / Budget Calculator */}
+                <div style={{
+                  backgroundColor: "#f8fafc", padding: "16px", borderRadius: "12px",
+                  border: "1px solid #e2e8f0", marginBottom: "16px", display: "flex", flexDirection: "column", gap: "14px"
+                }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
+                    <span style={{ fontSize: "14px", fontWeight: "800", color: "#0f172a" }}>
+                      🧮 Option Position &amp; Profit/Loss Budget Calculator ({optSymbol} • 1 Lot = {lotSize} qty)
+                    </span>
+                    {optData && (
+                      <span style={{ fontSize: "12px", color: "#475569", fontWeight: "600" }}>
+                        Spot: <b style={{ color: "#0f172a" }}>₹{optData.spot}</b> &bull; ATM: <b>{optData.atm_strike}</b>
+                        {optData.pcr !== null && <> &bull; PCR: <b style={{ color: optData.pcr >= 1 ? "#16a34a" : "#dc2626" }}>{optData.pcr}</b></>}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Inputs Row */}
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(135px, 1fr))", gap: "10px" }}>
+                    <div>
+                      <div style={{ fontSize: "11px", color: "#64748b", fontWeight: "600", marginBottom: "4px" }}>Type &amp; Strike</div>
+                      <div style={{ display: "flex", gap: "4px" }}>
+                        <select
+                          value={optType}
+                          onChange={(e) => setOptType(e.target.value)}
+                          style={{ ...styles.fundInput, width: "68px", padding: "6px" }}
+                        >
+                          <option value="CE">CE</option>
+                          <option value="PE">PE</option>
+                        </select>
+                        <input
+                          type="text"
+                          value={optStrike}
+                          onChange={(e) => setOptStrike(e.target.value)}
+                          placeholder="Strike"
+                          style={{ ...styles.fundInput, width: "100%", padding: "6px 8px" }}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div style={{ fontSize: "11px", color: "#64748b", fontWeight: "600", marginBottom: "4px" }}>Premium (₹)</div>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="0.05"
+                        value={optPremium}
+                        onChange={(e) => setOptPremium(e.target.value)}
+                        style={{ ...styles.fundInput, width: "100%", padding: "6px 8px", boxSizing: "border-box" }}
+                      />
+                    </div>
+
+                    <div>
+                      <div style={{ fontSize: "11px", color: "#64748b", fontWeight: "600", marginBottom: "4px" }}>Lots ({qtyTotal} qty)</div>
+                      <input
+                        type="number"
+                        min="1"
+                        step="1"
+                        value={optLots}
+                        onChange={(e) => setOptLots(e.target.value)}
+                        style={{ ...styles.fundInput, width: "100%", padding: "6px 8px", boxSizing: "border-box" }}
+                      />
+                    </div>
+
+                    <div>
+                      <div style={{ fontSize: "11px", color: "#15803d", fontWeight: "700", marginBottom: "4px" }}>Target (+pts)</div>
+                      <input
+                        type="number"
+                        min="1"
+                        step="1"
+                        value={optTargetPts}
+                        onChange={(e) => setOptTargetPts(e.target.value)}
+                        style={{ ...styles.fundInput, width: "100%", padding: "6px 8px", boxSizing: "border-box" }}
+                      />
+                    </div>
+
+                    <div>
+                      <div style={{ fontSize: "11px", color: "#dc2626", fontWeight: "700", marginBottom: "4px" }}>Stop-Loss (-pts)</div>
+                      <input
+                        type="number"
+                        min="1"
+                        step="1"
+                        value={optSlPts}
+                        onChange={(e) => setOptSlPts(e.target.value)}
+                        style={{ ...styles.fundInput, width: "100%", padding: "6px 8px", boxSizing: "border-box" }}
+                      />
+                    </div>
+
+                    <div>
+                      <div style={{ fontSize: "11px", color: "#2563eb", fontWeight: "700", marginBottom: "4px" }}>My Budget (₹)</div>
+                      <input
+                        type="number"
+                        min="500"
+                        step="500"
+                        value={optBudget}
+                        onChange={(e) => setOptBudget(e.target.value)}
+                        style={{ ...styles.fundInput, width: "100%", padding: "6px 8px", boxSizing: "border-box" }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Output Summary Cards */}
+                  <div style={styles.metricsGrid}>
+                    <div style={{ ...styles.metricCard, backgroundColor: "#ffffff" }}>
+                      <span style={styles.metricLabel}>Capital Required ({lotsNum} {lotsNum === 1 ? "Lot" : "Lots"})</span>
+                      <span style={{ ...styles.metricValue, color: "#0f172a" }}>
+                        ₹{capitalRequired.toLocaleString("en-IN", { maximumFractionDigits: 2 })}
+                      </span>
+                      <span style={styles.metricHint}>
+                        1 Lot = ₹{costPerLot.toLocaleString("en-IN", { maximumFractionDigits: 0 })} &bull; Budget fits <b>{maxAffordableLots}</b> {maxAffordableLots === 1 ? "lot" : "lots"}
+                      </span>
+                    </div>
+
+                    <div style={{ ...styles.metricCard, backgroundColor: "#f0fdf4", borderColor: "#bbf7d0" }}>
+                      <span style={{ ...styles.metricLabel, color: "#166534" }}>🎯 Target Profit (+{tgtPtsNum} pts)</span>
+                      <span style={{ ...styles.metricValue, color: "#15803d" }}>
+                        +₹{profitAtTarget.toLocaleString("en-IN", { maximumFractionDigits: 2 })}
+                      </span>
+                      <span style={{ ...styles.metricHint, color: "#166534" }}>
+                        Exit Premium: ₹{targetExitPrem.toFixed(2)} (+{roiPct}% ROI)
+                      </span>
+                    </div>
+
+                    <div style={{ ...styles.metricCard, backgroundColor: "#fef2f2", borderColor: "#fecaca" }}>
+                      <span style={{ ...styles.metricLabel, color: "#991b1b" }}>🛑 Max Loss at SL (-{slPtsNum} pts)</span>
+                      <span style={{ ...styles.metricValue, color: "#dc2626" }}>
+                        -₹{lossAtSl.toLocaleString("en-IN", { maximumFractionDigits: 2 })}
+                      </span>
+                      <span style={{ ...styles.metricHint, color: "#991b1b" }}>
+                        Exit Premium: ₹{slExitPrem.toFixed(2)} (-{riskPct}% Risk)
+                      </span>
+                    </div>
+
+                    <div style={{ ...styles.metricCard, backgroundColor: "#eff6ff", borderColor: "#bfdbfe" }}>
+                      <span style={{ ...styles.metricLabel, color: "#1e40af" }}>⚖️ Risk : Reward Ratio</span>
+                      <span style={{ ...styles.metricValue, color: "#1d4ed8" }}>
+                        1 : {rrRatio}
+                      </span>
+                      <span style={{ ...styles.metricHint, color: capitalRequired <= budgetNum ? "#15803d" : "#dc2626", fontWeight: "700" }}>
+                        {capitalRequired <= budgetNum ? "✅ Within Your Budget" : `⚠️ Exceeds Budget by ₹${(capitalRequired - budgetNum).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live Option Chain Table */}
+                {optData?.chain ? (
+                  <div style={styles.tableContainer}>
+                    <table style={styles.table}>
+                      <thead>
+                        <tr>
+                          <th style={styles.th}>CE OI</th>
+                          <th style={styles.th}>CE IV</th>
+                          <th style={{ ...styles.th, backgroundColor: "#f0fdf4", color: "#15803d" }}>CE LTP (Click)</th>
+                          <th style={{ ...styles.th, textAlign: "center", backgroundColor: "#eff6ff", color: "#1d4ed8" }}>STRIKE</th>
+                          <th style={{ ...styles.th, backgroundColor: "#fef2f2", color: "#b91c1c" }}>PE LTP (Click)</th>
+                          <th style={styles.th}>PE IV</th>
+                          <th style={styles.th}>PE OI</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {optData.chain.map((row) => (
+                          <tr key={row.strike} style={{ ...styles.tr, backgroundColor: row.is_atm ? "#fefce8" : "transparent" }}>
+                            <td style={styles.td}>{row.ce_oi ? row.ce_oi.toLocaleString() : "—"}</td>
+                            <td style={styles.td}>{row.ce_iv ? `${row.ce_iv}%` : "—"}</td>
+                            <td
+                              onClick={() => {
+                                setOptType("CE");
+                                setOptStrike(String(row.strike));
+                                setOptPremium(String(row.ce_ltp));
+                              }}
+                              style={{
+                                ...styles.td,
+                                fontWeight: "800",
+                                color: "#15803d",
+                                backgroundColor: "#f0fdf4",
+                                cursor: "pointer"
+                              }}
+                              title="Click to load this Call (CE) premium into calculator"
+                            >
+                              ₹{row.ce_ltp}
+                            </td>
+                            <td style={{ ...styles.td, textAlign: "center", fontWeight: "800", color: row.is_atm ? "#b45309" : "#0f172a", backgroundColor: row.is_atm ? "#fef08a" : "#f8fafc" }}>
+                              {row.strike} {row.is_atm ? "★ ATM" : ""}
+                            </td>
+                            <td
+                              onClick={() => {
+                                setOptType("PE");
+                                setOptStrike(String(row.strike));
+                                setOptPremium(String(row.pe_ltp));
+                              }}
+                              style={{
+                                ...styles.td,
+                                fontWeight: "800",
+                                color: "#dc2626",
+                                backgroundColor: "#fef2f2",
+                                cursor: "pointer"
+                              }}
+                              title="Click to load this Put (PE) premium into calculator"
+                            >
+                              ₹{row.pe_ltp}
+                            </td>
+                            <td style={styles.td}>{row.pe_iv ? `${row.pe_iv}%` : "—"}</td>
+                            <td style={styles.td}>{row.pe_oi ? row.pe_oi.toLocaleString() : "—"}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div style={{ ...styles.emptyStateBox, padding: "24px" }}>
+                    <div style={{ fontSize: "13px", color: "#475569" }}>
+                      Click <b>"▶ Fetch Live Option Chain"</b> above to load live Strikes, CE/PE Premiums, OI, IV, and PCR for <b>{optSymbol}</b> (saves RAM until clicked).
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* ── LIVE ENGINE START / STOP BAR (FOR LIVE & PAPER TABS) ── */}
+          {activeTab !== "BACKTEST" && (
+            <div style={{
+              display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px",
+              padding: "14px 18px", borderRadius: "12px",
+              backgroundColor: engineRunning ? "#f0fdf4" : "#fffbeb",
+              border: `1px solid ${engineRunning ? "#bbf7d0" : "#fde68a"}`
+            }}>
+              <div>
+                <div style={{ fontSize: "14px", fontWeight: "800", color: engineRunning ? "#15803d" : "#b45309" }}>
+                  {engineRunning ? "● Live Angel One Engine: RUNNING" : "⏹ Live Angel One Engine: IDLE (0 MB RAM & Creds Unused)"}
+                </div>
+                <div style={{ fontSize: "12px", color: "#64748b", marginTop: "2px" }}>
+                  {engineRunning
+                    ? "Fetching live 1-min candles, WebSocket ticks & ML predictions. Stop anytime to save RAM."
+                    : "Click Start to log into Angel One, stream live prices, and activate ML & Paper Trading."}
+                </div>
+              </div>
+              <button
+                onClick={engineRunning ? handleStopEngine : handleStartEngine}
+                disabled={engineLoading}
+                style={{
+                  backgroundColor: engineRunning ? "#dc2626" : "#16a34a",
+                  color: "#ffffff", border: "none", padding: "9px 18px", borderRadius: "8px",
+                  fontSize: "13px", fontWeight: "800", cursor: engineLoading ? "not-allowed" : "pointer",
+                  boxShadow: "0 2px 6px rgba(0,0,0,0.12)"
+                }}
+              >
+                {engineLoading
+                  ? "⏳ Please wait..."
+                  : engineRunning
+                  ? "⏹ Stop Live Engine (Save RAM)"
+                  : "▶ Start Live Engine (Login & Stream)"}
+              </button>
             </div>
           )}
 

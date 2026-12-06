@@ -30,6 +30,7 @@ from core.ml_model import auto_train_if_needed, predict_signal, load_model
 from core.paper_trader import PaperTradingEngine
 from core.streamer import AngelOneLiveStreamer
 from core.orb_backtester import run_nifty_orb_backtest
+from core.option_chain import get_option_chain_data
 
 # ─────────────────────────────────────────────
 # ENV
@@ -79,6 +80,8 @@ SUPPORTED_SYMBOLS = {
 active_stock_symbol = "SBIN"
 switch_stock_event  = threading.Event()
 smart_api_obj       = None
+engine_running      = False
+engine_stop_event   = threading.Event()
 
 # ─────────────────────────────────────────────
 # DATABASE
@@ -364,13 +367,17 @@ def get_day_summary(stock: str = "SBIN"):
 # ─────────────────────────────────────────────
 
 def update_market_data_loop():
-    global market_data, active_stock_symbol, smart_api_obj
+    global market_data, active_stock_symbol, smart_api_obj, engine_running
 
+    engine_running = True
+    market_data["error"] = None
+    market_data["last_updated"] = "Starting Live Engine..."
     print("🚀 AlphaBot Market Engine Started...")
 
     obj, auth_tokens, success = login_smart_api()
     if not success:
         market_data["error"] = "Login Failed. Check credentials."
+        engine_running = False
         return
     smart_api_obj = obj
 
@@ -400,7 +407,7 @@ def update_market_data_loop():
     last_sentiment_fetch  = datetime.min
     loop_count            = 0
 
-    while True:
+    while not engine_stop_event.is_set():
         try:
             curr_sym = active_stock_symbol
             sym_meta = SUPPORTED_SYMBOLS.get(curr_sym, SUPPORTED_SYMBOLS["SBIN"])
@@ -614,13 +621,22 @@ def update_market_data_loop():
             switch_stock_event.wait(timeout=10)
             switch_stock_event.clear()
 
+    if streamer:
+        try:
+            streamer.stop_requested = True
+        except Exception:
+            pass
+    engine_running = False
+    market_data["last_updated"] = "Engine Stopped (RAM Saved)"
+    print("⏹️ AlphaBot Market Engine Stopped.")
+
 # ─────────────────────────────────────────────
 # FASTAPI APP
 # ─────────────────────────────────────────────
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    threading.Thread(target=update_market_data_loop, daemon=True).start()
+    # Lazy-start: do NOT log into Angel One or train ML on boot to save RAM & creds
     yield
 
 app = FastAPI(lifespan=lifespan)
@@ -630,6 +646,33 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"]
 )
+
+@app.get("/engine/status")
+def get_engine_status():
+    return {
+        "running": engine_running,
+        "market_status": market_data.get("market_status", "IDLE"),
+        "last_updated": market_data.get("last_updated", "Idle (Click Start)")
+    }
+
+@app.post("/engine/start")
+def start_engine():
+    global engine_running
+    if engine_running:
+        return {"success": True, "running": True, "message": "Live Engine is already running."}
+    engine_stop_event.clear()
+    switch_stock_event.clear()
+    threading.Thread(target=update_market_data_loop, daemon=True).start()
+    return {"success": True, "running": True, "message": "Live Engine started! Logging into Angel One..."}
+
+@app.post("/engine/stop")
+def stop_engine():
+    global engine_running
+    engine_stop_event.set()
+    switch_stock_event.set()
+    engine_running = False
+    market_data["last_updated"] = "Engine Stopped (RAM Saved)"
+    return {"success": True, "running": False, "message": "Live Engine stopped. RAM & credentials are idle."}
 
 # ─────────────────────────────────────────────
 # STOCK SELECTOR ENDPOINTS
@@ -813,6 +856,16 @@ def backtest_nifty_orb(target_pts: float = 100.0, sl_pts: float = 50.0, use_vwap
         sl_pts=sl_pts,
         use_vwap=use_vwap,
         force_refresh=refresh
+    )
+
+@app.get("/option-chain")
+def option_chain_endpoint(symbol: str = "NIFTY", expiry: str = None):
+    global smart_api_obj
+    return get_option_chain_data(
+        symbol=symbol,
+        expiry=expiry,
+        obj=smart_api_obj,
+        supported_symbols=SUPPORTED_SYMBOLS
     )
 
 # ─────────────────────────────────────────────
