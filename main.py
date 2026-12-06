@@ -861,10 +861,15 @@ def backtest_nifty_orb(target_pts: float = 100.0, sl_pts: float = 50.0, use_vwap
 @app.get("/option-chain")
 def option_chain_endpoint(symbol: str = "NIFTY", expiry: str = None):
     global smart_api_obj
+    obj = smart_api_obj
+    if obj is None:
+        obj, _, _ = login_smart_api()
+        if obj is not None:
+            smart_api_obj = obj
     return get_option_chain_data(
         symbol=symbol,
         expiry=expiry,
-        obj=smart_api_obj,
+        obj=obj,
         supported_symbols=SUPPORTED_SYMBOLS
     )
 

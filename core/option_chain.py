@@ -192,12 +192,160 @@ def _get_spot_price_fallback(symbol: str, obj=None, supported_symbols: dict = No
     return 0.0
 
 
+def fetch_angel_one_option_chain(symbol: str, expiry: str = None, obj=None, supported_symbols: dict = None) -> dict | None:
+    """
+    Fetches real live Option Chain (LTP, OI, Volume, % Change) directly from Angel One SmartAPI
+    using searchScrip + getMarketData('FULL', {'NFO': tokens}). Zero 25MB file download.
+    """
+    if obj is None:
+        return None
+    sym = symbol.upper().strip()
+    spot = _get_spot_price_fallback(sym, obj=obj, supported_symbols=supported_symbols)
+    if spot <= 0:
+        return None
+
+    step = _get_strike_step(sym, spot)
+    atm_strike = round(spot / step) * step
+
+    try:
+        # Search NFO contracts for this symbol
+        search_res = obj.searchScrip("NFO", sym)
+        items = (search_res or {}).get("data") or []
+        if not items:
+            return None
+
+        # Parse option contracts matching sym (e.g., NIFTY08DEC2625700CE)
+        import re
+        pattern = re.compile(rf"^{re.escape(sym)}(\d{{2}}[A-Z]{{3}}\d{{2}})(\d+(?:\.\d+)?)(CE|PE)$")
+        contracts = {}  # (exp_str, strike_float, opt_type) -> item
+        expiries_set = set()
+
+        for it in items:
+            tsym = str(it.get("tradingsymbol", "")).upper()
+            m = pattern.match(tsym)
+            if not m:
+                continue
+            exp_code, strike_str, opt_type = m.group(1), m.group(2), m.group(3)
+            strike_val = float(strike_str)
+            expiries_set.add(exp_code)
+            contracts[(exp_code, strike_val, opt_type)] = it
+
+        if not expiries_set:
+            return None
+
+        # Sort expiries chronologically
+        def _parse_exp(e):
+            try:
+                return datetime.strptime(e, "%d%b%y")
+            except Exception:
+                return datetime.max
+
+        sorted_expiries = sorted(expiries_set, key=_parse_exp)
+        now_date = datetime.now().date()
+        future_expiries = [e for e in sorted_expiries if _parse_exp(e).date() >= now_date] or sorted_expiries
+        selected_exp = expiry if (expiry and expiry in future_expiries) else future_expiries[0]
+
+        # Collect ATM +/- 10 strikes
+        target_strikes = [round(atm_strike + i * step, 2) for i in range(-10, 11)]
+        tokens_to_fetch = []
+        token_map = {}
+
+        for st in target_strikes:
+            for otype in ("CE", "PE"):
+                it = contracts.get((selected_exp, st, otype))
+                if it and it.get("symboltoken"):
+                    tok = str(it["symboltoken"])
+                    tokens_to_fetch.append(tok)
+                    token_map[tok] = (st, otype, it)
+
+        if not tokens_to_fetch:
+            return None
+
+        # Fetch full market data (LTP, OI, Volume) in batches of 45
+        live_quotes = {}
+        for i in range(0, len(tokens_to_fetch), 45):
+            batch = tokens_to_fetch[i:i + 45]
+            try:
+                md_res = obj.getMarketData("FULL", {"NFO": batch})
+                fetched = ((md_res or {}).get("data") or {}).get("fetched") or []
+                for q in fetched:
+                    live_quotes[str(q.get("symbolToken"))] = q
+            except Exception:
+                pass
+
+        if not live_quotes:
+            return None
+
+        chain = []
+        total_ce_oi = 0
+        total_pe_oi = 0
+        lot_size = NSE_LOT_SIZES.get(sym, 75)
+
+        for st in target_strikes:
+            ce_it = contracts.get((selected_exp, st, "CE"))
+            pe_it = contracts.get((selected_exp, st, "PE"))
+            ce_q = live_quotes.get(str(ce_it["symboltoken"])) if ce_it else None
+            pe_q = live_quotes.get(str(pe_it["symboltoken"])) if pe_it else None
+
+            if not ce_q and not pe_q:
+                continue
+
+            if ce_it and ce_it.get("lotsize"):
+                lot_size = int(float(ce_it["lotsize"]))
+
+            ce_oi = int(float((ce_q or {}).get("opnInterest") or 0))
+            pe_oi = int(float((pe_q or {}).get("opnInterest") or 0))
+            total_ce_oi += ce_oi
+            total_pe_oi += pe_oi
+
+            chain.append({
+                "strike": st,
+                "is_atm": abs(st - atm_strike) < (step * 0.5),
+                "ce_ltp": round(float((ce_q or {}).get("ltp") or 0), 2),
+                "ce_oi": ce_oi,
+                "ce_chg_oi": 0,
+                "ce_vol": int(float((ce_q or {}).get("tradeVolume") or 0)),
+                "ce_iv": 0,
+                "pe_ltp": round(float((pe_q or {}).get("ltp") or 0), 2),
+                "pe_oi": pe_oi,
+                "pe_chg_oi": 0,
+                "pe_vol": int(float((pe_q or {}).get("tradeVolume") or 0)),
+                "pe_iv": 0,
+            })
+
+        if not chain:
+            return None
+
+        pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
+        return {
+            "success": True,
+            "source": "ANGEL ONE LIVE OPTION CHAIN",
+            "symbol": sym,
+            "spot": round(spot, 2),
+            "atm_strike": atm_strike,
+            "lot_size": lot_size,
+            "expiry": selected_exp,
+            "expiries": future_expiries[:6],
+            "pcr": pcr,
+            "total_ce_oi": total_ce_oi,
+            "total_pe_oi": total_pe_oi,
+            "chain": chain
+        }
+    except Exception:
+        return None
+
+
 def get_option_chain_data(symbol: str = "NIFTY", expiry: str = None, obj=None, supported_symbols: dict = None) -> dict:
     """
-    Returns live NSE Option Chain if reachable; otherwise builds an accurate
-    ATM +/- 10 strike chain using live spot price + Black-Scholes fair-value premiums.
+    Returns real Option Chain from Angel One SmartAPI or NSE India;
+    falls back to live Spot + Black-Scholes fair-value premiums if both are unavailable.
     """
     sym = symbol.upper().strip()
+
+    angel_oc = fetch_angel_one_option_chain(sym, expiry=expiry, obj=obj, supported_symbols=supported_symbols)
+    if angel_oc:
+        return angel_oc
+
     live_nse = fetch_nse_live_option_chain(sym, expiry=expiry)
     if live_nse:
         return live_nse
@@ -213,13 +361,14 @@ def get_option_chain_data(symbol: str = "NIFTY", expiry: str = None, obj=None, s
     atm_strike = round(spot / step) * step
     sigma = 0.14 if sym in ("NIFTY", "BANKNIFTY") else 0.24
     r = 0.065
-    t_years = 7.0 / 365.0
 
-    # Next Thursday expiry label
+    # Next Tuesday for NIFTY weekly expiry, Thursday for others
     now = datetime.now()
-    days_ahead = (3 - now.weekday()) % 7
+    target_weekday = 1 if sym == "NIFTY" else 3
+    days_ahead = (target_weekday - now.weekday()) % 7
     if days_ahead == 0:
         days_ahead = 7
+    t_years = max(1.0, float(days_ahead)) / 365.0
     next_exp = (now + timedelta(days=days_ahead)).strftime("%d-%b-%Y")
 
     chain = []
