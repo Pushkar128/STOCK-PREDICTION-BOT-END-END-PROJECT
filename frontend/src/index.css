@@ -5,22 +5,38 @@
 
   color-scheme: light dark;
   color: rgba(255, 255, 255, 0.87);
-  background-color: #0d1117; /* Updated to match your dashboard theme */
+  background-color: #0d1117;
 
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  
-  /* Hides scrollbar for Firefox */
-  scrollbar-width: none;
 }
 
-/* Hides scrollbar for Chrome, Edge, and Safari */
+/* OPTIONAL: keep scrollbar visible (recommended while dev) */
 ::-webkit-scrollbar {
-  display: none;
+  width: 6px;
+}
+::-webkit-scrollbar-thumb {
+  background: #444;
+  border-radius: 10px;
 }
 
+/* 🔥 FIXED BODY */
+body {
+  margin: 0;
+  width: 100%;
+  min-height: 100vh;
+  overflow-y: auto;   /* ✅ ALLOW SCROLL */
+  background-color: #0d1117;
+}
+
+/* 🔥 ROOT FIX */
+#root {
+  min-height: 100vh;
+}
+
+/* LINKS */
 a {
   font-weight: 500;
   color: #646cff;
@@ -30,21 +46,13 @@ a:hover {
   color: #535bf2;
 }
 
-body {
-  margin: 0;
-  display: flex;
-  justify-content: center; /* Ensures horizontal centering */
-  align-items: center;     /* Ensures vertical centering */
-  width: 100vw;            /* Forces exact window width */
-  height: 100vh;           /* Forces exact window height */
-  overflow: hidden;        /* REMOVES THE SCROLLBARS */
-}
-
+/* HEADINGS */
 h1 {
   font-size: 3.2em;
   line-height: 1.1;
 }
 
+/* BUTTONS */
 button {
   border-radius: 8px;
   border: 1px solid transparent;
@@ -64,6 +72,7 @@ button:focus-visible {
   outline: 4px auto -webkit-focus-ring-color;
 }
 
+/* LIGHT MODE */
 @media (prefers-color-scheme: light) {
   :root {
     color: #213547;

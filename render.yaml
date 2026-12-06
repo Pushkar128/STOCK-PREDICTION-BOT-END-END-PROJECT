@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: alphabot-pro-nifty
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt && cd frontend && npm install && npm run build
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: API_KEY
+        sync: false
+      - key: CLIENT_ID
+        sync: false
+      - key: PASSWORD
+        sync: false
+      - key: TOTP_SECRET
+        sync: false

@@ -1,0 +1,16 @@
+fastapi
+uvicorn
+pyotp
+pandas
+numpy
+smartapi-python
+logzero
+websocket-client
+sqlalchemy
+python-dotenv
+pydantic
+scikit-learn
+joblib
+yfinance
+requests
+vaderSentiment
