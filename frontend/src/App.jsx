@@ -97,6 +97,51 @@ function App() {
   const [optSlPts, setOptSlPts]           = useState("15");
   const [optBudget, setOptBudget]         = useState("15000");
 
+  // Session-Only Auth State (RAM only, never localStorage)
+  const [sessionToken, setSessionToken]   = useState(null);
+  const [hasEnvCreds, setHasEnvCreds]     = useState(false);
+  const [authLoading, setAuthLoading]     = useState(false);
+  const [authError, setAuthError]         = useState("");
+  const [loginForm, setLoginForm]         = useState({
+    api_key: "", client_id: "", password: "", totp_secret: ""
+  });
+
+  const handleSessionLogin = async (e, useEnv = false) => {
+    if (e) e.preventDefault();
+    setAuthLoading(true);
+    setAuthError("");
+    try {
+      const payload = useEnv ? { use_env: true } : loginForm;
+      const res = await axios.post(`${BASE_URL}/auth/login`, payload);
+      if (res.data?.success && res.data?.session_token) {
+        const tok = res.data.session_token;
+        axios.defaults.headers.common["X-Session-Token"] = tok;
+        setSessionToken(tok);
+        setLoginForm({ api_key: "", client_id: "", password: "", totp_secret: "" });
+        fetchStocks();
+        fetchEngineStatus();
+      } else {
+        setAuthError(res.data?.message || "Login failed. Check your credentials.");
+      }
+    } catch (err) {
+      setAuthError("Could not reach backend. If Render is waking up, wait 30s and retry.");
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSessionLogout = async () => {
+    try {
+      await axios.post(`${BASE_URL}/auth/logout`);
+    } catch (e) {}
+    delete axios.defaults.headers.common["X-Session-Token"];
+    setSessionToken(null);
+    setEngineRunning(false);
+    setOrbResult(null);
+    setOptData(null);
+    setLoginForm({ api_key: "", client_id: "", password: "", totp_secret: "" });
+  };
+
   const handleFetchOptionChain = async (symOverride = null, expOverride = null) => {
     const targetSym = symOverride || optSymbol;
     const targetExp = expOverride !== null ? expOverride : optExpiry;
@@ -229,19 +274,36 @@ function App() {
     }
   };
 
-  // Initial load: do NOT auto-start backtest or live engine until user clicks Start
+  // Check auth capabilities on mount (does NOT log in or store anything)
   useEffect(() => {
-    fetchStocks();
-    fetchEngineStatus();
+    axios.get(`${BASE_URL}/auth/status`).then(res => {
+      if (res.data?.has_env_creds) setHasEnvCreds(true);
+    }).catch(() => {});
   }, []);
+
+  // Auto-wipe Render backend RAM session when tab/Chrome is closed
+  useEffect(() => {
+    if (!sessionToken) return;
+    const handleTabClose = () => {
+      try {
+        navigator.sendBeacon(`${BASE_URL}/auth/logout?token=${encodeURIComponent(sessionToken)}`);
+      } catch (e) {}
+    };
+    window.addEventListener("pagehide", handleTabClose);
+    window.addEventListener("beforeunload", handleTabClose);
+    return () => {
+      window.removeEventListener("pagehide", handleTabClose);
+      window.removeEventListener("beforeunload", handleTabClose);
+    };
+  }, [sessionToken]);
 
   // Poll live data ONLY when Live Engine is explicitly started
   useEffect(() => {
-    if (!engineRunning) return;
+    if (!engineRunning || !sessionToken) return;
     fetchData();
     const dataTimer = setInterval(fetchData, 4000);
     return () => clearInterval(dataTimer);
-  }, [engineRunning]);
+  }, [engineRunning, sessionToken]);
 
   // Tick every 30s to keep countdown fresh
   useEffect(() => {
@@ -814,6 +876,122 @@ function App() {
     );
   };
 
+  if (!sessionToken) {
+    return (
+      <div style={{ ...styles.fullPageCenter, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <div style={{
+          ...styles.card, maxWidth: "460px", width: "100%", padding: "32px",
+          boxShadow: "0 10px 30px rgba(15, 23, 42, 0.08)"
+        }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "12px", marginBottom: "16px" }}>
+            <div style={styles.logoIcon}>🔐</div>
+            <div>
+              <h2 style={styles.title}>AlphaBot Pro</h2>
+              <span style={styles.subTitle}>Session-Only Angel One Login</span>
+            </div>
+          </div>
+
+          <div style={{
+            backgroundColor: "#f0fdf4", border: "1px solid #bbf7d0", color: "#15803d",
+            padding: "10px 12px", borderRadius: "10px", fontSize: "12px", marginBottom: "18px", lineHeight: "1.4"
+          }}>
+            🔒 <b>Zero-Storage Security:</b> Credentials are held in temporary RAM for this tab only, never saved to disk or Render Env Vars, and auto-wiped when you close Chrome.
+          </div>
+
+          {authError && (
+            <div style={{ ...styles.errorBanner, marginBottom: "14px" }}>
+              ⚠️ {authError}
+            </div>
+          )}
+
+          <form onSubmit={(e) => handleSessionLogin(e, false)} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+            <div>
+              <label style={{ fontSize: "12px", fontWeight: "700", color: "#334155", display: "block", marginBottom: "4px" }}>
+                Angel One API Key
+              </label>
+              <input
+                type="password"
+                required
+                value={loginForm.api_key}
+                onChange={(e) => setLoginForm({ ...loginForm, api_key: e.target.value })}
+                placeholder="Enter SmartAPI Key"
+                style={{ ...styles.fundInput, width: "100%", boxSizing: "border-box" }}
+              />
+            </div>
+
+            <div>
+              <label style={{ fontSize: "12px", fontWeight: "700", color: "#334155", display: "block", marginBottom: "4px" }}>
+                Client ID
+              </label>
+              <input
+                type="text"
+                required
+                value={loginForm.client_id}
+                onChange={(e) => setLoginForm({ ...loginForm, client_id: e.target.value })}
+                placeholder="e.g. A123456"
+                style={{ ...styles.fundInput, width: "100%", boxSizing: "border-box" }}
+              />
+            </div>
+
+            <div>
+              <label style={{ fontSize: "12px", fontWeight: "700", color: "#334155", display: "block", marginBottom: "4px" }}>
+                PIN / Password
+              </label>
+              <input
+                type="password"
+                required
+                value={loginForm.password}
+                onChange={(e) => setLoginForm({ ...loginForm, password: e.target.value })}
+                placeholder="Enter Angel One PIN"
+                style={{ ...styles.fundInput, width: "100%", boxSizing: "border-box" }}
+              />
+            </div>
+
+            <div>
+              <label style={{ fontSize: "12px", fontWeight: "700", color: "#334155", display: "block", marginBottom: "4px" }}>
+                TOTP Secret
+              </label>
+              <input
+                type="password"
+                required
+                value={loginForm.totp_secret}
+                onChange={(e) => setLoginForm({ ...loginForm, totp_secret: e.target.value })}
+                placeholder="Enter TOTP Secret Key"
+                style={{ ...styles.fundInput, width: "100%", boxSizing: "border-box" }}
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={authLoading}
+              style={{
+                backgroundColor: "#2563eb", color: "#ffffff", border: "none",
+                padding: "11px 18px", borderRadius: "10px", fontSize: "14px", fontWeight: "800",
+                cursor: authLoading ? "not-allowed" : "pointer", marginTop: "4px"
+              }}
+            >
+              {authLoading ? "⏳ Verifying with Angel One..." : "🔓 Start Secure Session"}
+            </button>
+          </form>
+
+          {hasEnvCreds && (
+            <button
+              onClick={() => handleSessionLogin(null, true)}
+              disabled={authLoading}
+              style={{
+                width: "100%", marginTop: "10px", backgroundColor: "#f8fafc", color: "#0f172a",
+                border: "1px solid #cbd5e1", padding: "9px 16px", borderRadius: "10px",
+                fontSize: "12px", fontWeight: "700", cursor: "pointer"
+              }}
+            >
+              ⚡ Quick Login using Local .env
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div style={styles.fullPageCenter}>
       <div style={styles.card}>
@@ -853,6 +1031,18 @@ function App() {
             }}>
               {data.feed_status || "⚡ WebSocket 2.0"}
             </div>
+
+            <button
+              onClick={handleSessionLogout}
+              style={{
+                backgroundColor: "#fee2e2", color: "#b91c1c", border: "1px solid #fecaca",
+                padding: "6px 12px", borderRadius: "20px", fontSize: "12px", fontWeight: "700",
+                cursor: "pointer"
+              }}
+              title="Immediately wipe your Angel One session from RAM"
+            >
+              🔒 Lock &amp; Wipe
+            </button>
           </div>
         </div>
 

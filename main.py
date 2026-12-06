@@ -5,7 +5,8 @@ import pyotp
 import pandas as pd
 import threading
 import time
-from fastapi import FastAPI
+import secrets
+from fastapi import FastAPI, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -41,9 +42,17 @@ CLIENT_ID   = os.getenv("CLIENT_ID")
 PASSWORD    = os.getenv("PASSWORD")
 TOTP_SECRET = os.getenv("TOTP_SECRET")
 
-if not all([API_KEY, CLIENT_ID, PASSWORD, TOTP_SECRET]):
-    print("❌ Missing credentials in .env")
-    exit(1)
+# Session-only RAM credential store (never written to disk or DB)
+session_creds        = None
+active_session_token = None
+session_auth_tokens  = {}
+
+class SessionLoginRequest(BaseModel):
+    api_key: str = ""
+    client_id: str = ""
+    password: str = ""
+    totp_secret: str = ""
+    use_env: bool = False
 
 # ─────────────────────────────────────────────
 # SUPPORTED STOCKS & INDICES (NSE ANGEL ONE)
@@ -196,18 +205,29 @@ def save_candles_to_disk(token_str: str, df: pd.DataFrame):
         except Exception:
             pass
 
-def login_smart_api():
+def login_smart_api(api_key=None, client_id=None, password=None, totp_secret=None):
+    ak = api_key or (session_creds or {}).get("api_key") or API_KEY
+    cid = client_id or (session_creds or {}).get("client_id") or CLIENT_ID
+    pwd = password or (session_creds or {}).get("password") or PASSWORD
+    totp = totp_secret or (session_creds or {}).get("totp_secret") or TOTP_SECRET
+
+    if not all([ak, cid, pwd, totp]):
+        print("⚠️ Missing Angel One credentials for login")
+        return None, {}, False
+
     try:
-        obj     = SmartConnect(api_key=API_KEY)
-        otp     = pyotp.TOTP(TOTP_SECRET).now()
-        session = obj.generateSession(CLIENT_ID, PASSWORD, otp)
+        obj     = SmartConnect(api_key=ak)
+        otp     = pyotp.TOTP(totp).now()
+        session = obj.generateSession(cid, pwd, otp)
         if not session.get("status"):
             print("❌ Login Failed")
             return None, {}, False
         session_data = session.get("data", {})
         tokens = {
             "jwt_token": session_data.get("jwtToken", ""),
-            "feed_token": session_data.get("feedToken", "")
+            "feed_token": session_data.get("feedToken", ""),
+            "api_key": ak,
+            "client_id": cid
         }
         print("✅ Logged into Angel One (Auth & Feed Tokens acquired)")
         return obj, tokens, True
@@ -367,27 +387,33 @@ def get_day_summary(stock: str = "SBIN"):
 # ─────────────────────────────────────────────
 
 def update_market_data_loop():
-    global market_data, active_stock_symbol, smart_api_obj, engine_running
+    global market_data, active_stock_symbol, smart_api_obj, engine_running, session_auth_tokens
 
     engine_running = True
     market_data["error"] = None
     market_data["last_updated"] = "Starting Live Engine..."
     print("🚀 AlphaBot Market Engine Started...")
 
-    obj, auth_tokens, success = login_smart_api()
+    if smart_api_obj is not None and session_auth_tokens.get("jwt_token"):
+        obj, auth_tokens, success = smart_api_obj, session_auth_tokens, True
+    else:
+        obj, auth_tokens, success = login_smart_api()
+        if success:
+            smart_api_obj = obj
+            session_auth_tokens = auth_tokens
+
     if not success:
         market_data["error"] = "Login Failed. Check credentials."
         engine_running = False
         return
-    smart_api_obj = obj
 
     # Start live sub-second streaming
     streamer = None
     if auth_tokens.get("jwt_token") and auth_tokens.get("feed_token"):
         streamer = AngelOneLiveStreamer(
             auth_token=auth_tokens["jwt_token"],
-            api_key=API_KEY,
-            client_code=CLIENT_ID,
+            api_key=auth_tokens.get("api_key") or API_KEY,
+            client_code=auth_tokens.get("client_id") or CLIENT_ID,
             feed_token=auth_tokens["feed_token"]
         )
         def on_live_tick(tick):
@@ -647,6 +673,64 @@ app.add_middleware(
     allow_headers=["*"]
 )
 
+def _is_session_authorized(x_session_token: str = None) -> bool:
+    if active_session_token is None:
+        return all([API_KEY, CLIENT_ID, PASSWORD, TOTP_SECRET])
+    return x_session_token == active_session_token
+
+@app.get("/auth/status")
+def get_auth_status(x_session_token: str = Header(default=None)):
+    has_env = bool(all([API_KEY, CLIENT_ID, PASSWORD, TOTP_SECRET]))
+    authed = bool(smart_api_obj is not None and active_session_token and x_session_token == active_session_token)
+    return {
+        "authenticated": authed,
+        "has_env_creds": has_env,
+        "session_active": bool(active_session_token is not None)
+    }
+
+@app.post("/auth/login")
+def session_login(req: SessionLoginRequest):
+    global smart_api_obj, session_creds, active_session_token, session_auth_tokens
+    if req.use_env:
+        ak, cid, pwd, totp = API_KEY, CLIENT_ID, PASSWORD, TOTP_SECRET
+    else:
+        ak, cid, pwd, totp = req.api_key.strip(), req.client_id.strip(), req.password.strip(), req.totp_secret.strip()
+
+    if not all([ak, cid, pwd, totp]):
+        return {"success": False, "message": "Please enter all 4 Angel One fields (API Key, Client ID, Password, TOTP Secret)."}
+
+    obj, tokens, success = login_smart_api(ak, cid, pwd, totp)
+    if not success or obj is None:
+        return {"success": False, "message": "Angel One login failed. Check your API Key, Client ID, Password, or TOTP Secret."}
+
+    smart_api_obj = obj
+    session_auth_tokens = tokens
+    session_creds = {"api_key": ak, "client_id": cid, "password": pwd, "totp_secret": totp}
+    active_session_token = secrets.token_urlsafe(24)
+    return {
+        "success": True,
+        "session_token": active_session_token,
+        "message": "✅ Logged into Angel One for this browser session only (RAM-only)."
+    }
+
+@app.post("/auth/logout")
+def session_logout(token: str = None, x_session_token: str = Header(default=None)):
+    global smart_api_obj, session_creds, active_session_token, session_auth_tokens, engine_running
+    provided = x_session_token or token
+    if active_session_token and provided and provided != active_session_token:
+        return {"success": False, "message": "Invalid session token"}
+
+    engine_stop_event.set()
+    switch_stock_event.set()
+    engine_running = False
+    smart_api_obj = None
+    session_creds = None
+    session_auth_tokens = {}
+    active_session_token = None
+    market_data["last_updated"] = "Session Wiped (Logged Out)"
+    print("🔒 Session logged out and all credentials wiped from RAM.")
+    return {"success": True, "message": "Session wiped from RAM."}
+
 @app.get("/engine/status")
 def get_engine_status():
     return {
@@ -656,14 +740,16 @@ def get_engine_status():
     }
 
 @app.post("/engine/start")
-def start_engine():
+def start_engine(x_session_token: str = Header(default=None)):
     global engine_running
+    if not _is_session_authorized(x_session_token):
+        return {"success": False, "message": "Please log in first to start the Live Engine."}
     if engine_running:
         return {"success": True, "running": True, "message": "Live Engine is already running."}
     engine_stop_event.clear()
     switch_stock_event.clear()
     threading.Thread(target=update_market_data_loop, daemon=True).start()
-    return {"success": True, "running": True, "message": "Live Engine started! Logging into Angel One..."}
+    return {"success": True, "running": True, "message": "Live Engine started!"}
 
 @app.post("/engine/stop")
 def stop_engine():
@@ -843,8 +929,10 @@ def square_off_stock(req: SquareOffStockRequest):
     return paper_trader.square_off_stock(req.stock, current_price=curr_price)
 
 @app.get("/backtest/nifty-orb")
-def backtest_nifty_orb(target_pts: float = 100.0, sl_pts: float = 50.0, use_vwap: bool = False, refresh: bool = False):
+def backtest_nifty_orb(target_pts: float = 100.0, sl_pts: float = 50.0, use_vwap: bool = False, refresh: bool = False, x_session_token: str = Header(default=None)):
     global smart_api_obj
+    if not _is_session_authorized(x_session_token):
+        return {"success": False, "error": "Please log in first."}
     obj = smart_api_obj
     if obj is None:
         obj, _, _ = login_smart_api()
@@ -859,8 +947,10 @@ def backtest_nifty_orb(target_pts: float = 100.0, sl_pts: float = 50.0, use_vwap
     )
 
 @app.get("/option-chain")
-def option_chain_endpoint(symbol: str = "NIFTY", expiry: str = None):
+def option_chain_endpoint(symbol: str = "NIFTY", expiry: str = None, x_session_token: str = Header(default=None)):
     global smart_api_obj
+    if not _is_session_authorized(x_session_token):
+        return {"success": False, "error": "Please log in first."}
     obj = smart_api_obj
     if obj is None:
         obj, _, _ = login_smart_api()
